@@ -1,5 +1,6 @@
 #include "app_controller.h"
 
+#include <cstddef>
 #include <cstring>
 
 #include "app_config.h"
@@ -26,8 +27,64 @@ struct AppState {
     display_model_t display {};
 };
 
-QueueHandle_t input_queue;
-QueueHandle_t display_queue;
+template <typename T>
+class FreeRtosQueue {
+public:
+    FreeRtosQueue() = default;
+    ~FreeRtosQueue()
+    {
+        reset();
+    }
+
+    FreeRtosQueue(const FreeRtosQueue &) = delete;
+    FreeRtosQueue &operator=(const FreeRtosQueue &) = delete;
+
+    [[nodiscard]] bool create(size_t depth)
+    {
+        reset();
+        handle_ = xQueueCreate(depth, sizeof(T));
+        return handle_ != nullptr;
+    }
+
+    void reset()
+    {
+        if (handle_ != nullptr) {
+            vQueueDelete(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+    [[nodiscard]] bool ready() const
+    {
+        return handle_ != nullptr;
+    }
+
+    [[nodiscard]] bool send(const T &value, TickType_t ticks = 0) const
+    {
+        return handle_ != nullptr && xQueueSend(handle_, &value, ticks) == pdTRUE;
+    }
+
+    [[nodiscard]] bool send_from_isr(const T &value, BaseType_t *woken) const
+    {
+        return handle_ != nullptr && xQueueSendFromISR(handle_, &value, woken) == pdTRUE;
+    }
+
+    [[nodiscard]] bool overwrite(const T &value) const
+    {
+        return handle_ != nullptr && xQueueOverwrite(handle_, &value) == pdTRUE;
+    }
+
+    [[nodiscard]] bool receive(T &value, TickType_t ticks) const
+    {
+        return handle_ != nullptr && xQueueReceive(handle_, &value, ticks) == pdTRUE;
+    }
+
+private:
+    QueueHandle_t handle_ = nullptr;
+};
+
+FreeRtosQueue<input_event_t> input_queue;
+FreeRtosQueue<display_model_t> display_queue;
 TaskHandle_t controller_task;
 TaskHandle_t display_task;
 AppState state;
@@ -44,11 +101,11 @@ bool is_pressed_event(key_event_type_t type)
 
 void request_display_render()
 {
-    if (display_queue == nullptr) {
+    if (!display_queue.ready()) {
         return;
     }
 
-    xQueueOverwrite(display_queue, &state.display);
+    (void)display_queue.overwrite(state.display);
 }
 
 void display_main(void *)
@@ -57,7 +114,7 @@ void display_main(void *)
 
     display_model_t model {};
     while (true) {
-        if (xQueueReceive(display_queue, &model, portMAX_DELAY) != pdTRUE) {
+        if (!display_queue.receive(model, portMAX_DELAY)) {
             continue;
         }
 
@@ -109,7 +166,7 @@ void controller_main(void *)
 
     input_event_t event {};
     while (true) {
-        if (xQueueReceive(input_queue, &event, portMAX_DELAY) != pdTRUE) {
+        if (!input_queue.receive(event, portMAX_DELAY)) {
             continue;
         }
 
@@ -131,18 +188,15 @@ void controller_main(void *)
 
 extern "C" esp_err_t app_controller_init(void)
 {
-    if (input_queue != nullptr) {
+    if (input_queue.ready()) {
         return ESP_OK;
     }
 
-    input_queue = xQueueCreate(APP_INPUT_QUEUE_DEPTH, sizeof(input_event_t));
-    if (input_queue == nullptr) {
+    if (!input_queue.create(APP_INPUT_QUEUE_DEPTH)) {
         return ESP_ERR_NO_MEM;
     }
-    display_queue = xQueueCreate(APP_DISPLAY_QUEUE_DEPTH, sizeof(display_model_t));
-    if (display_queue == nullptr) {
-        vQueueDelete(input_queue);
-        input_queue = nullptr;
+    if (!display_queue.create(APP_DISPLAY_QUEUE_DEPTH)) {
+        input_queue.reset();
         return ESP_ERR_NO_MEM;
     }
 
@@ -155,10 +209,8 @@ extern "C" esp_err_t app_controller_init(void)
         &display_task,
         CONTROL_CORE_ID);
     if (ok != pdPASS) {
-        vQueueDelete(display_queue);
-        vQueueDelete(input_queue);
-        display_queue = nullptr;
-        input_queue = nullptr;
+        display_queue.reset();
+        input_queue.reset();
         return ESP_ERR_NO_MEM;
     }
 
@@ -172,10 +224,8 @@ extern "C" esp_err_t app_controller_init(void)
         CONTROL_CORE_ID);
     if (ok != pdPASS) {
         vTaskDelete(display_task);
-        vQueueDelete(input_queue);
-        vQueueDelete(display_queue);
-        input_queue = nullptr;
-        display_queue = nullptr;
+        input_queue.reset();
+        display_queue.reset();
         display_task = nullptr;
         return ESP_ERR_NO_MEM;
     }
@@ -188,12 +238,11 @@ extern "C" esp_err_t app_controller_post_input(const input_event_t *event)
     if (event == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (input_queue == nullptr) {
+    if (!input_queue.ready()) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    BaseType_t ok = xQueueSend(input_queue, event, 0);
-    return ok == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+    return input_queue.send(*event) ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 extern "C" esp_err_t app_controller_post_input_from_isr(const input_event_t *event, int *higher_priority_task_woken)
@@ -201,16 +250,16 @@ extern "C" esp_err_t app_controller_post_input_from_isr(const input_event_t *eve
     if (event == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (input_queue == nullptr) {
+    if (!input_queue.ready()) {
         return ESP_ERR_INVALID_STATE;
     }
 
     BaseType_t woken = pdFALSE;
-    BaseType_t ok = xQueueSendFromISR(input_queue, event, &woken);
+    const bool ok = input_queue.send_from_isr(*event, &woken);
     if (higher_priority_task_woken != nullptr) {
         *higher_priority_task_woken = woken == pdTRUE ? 1 : 0;
     }
-    return ok == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+    return ok ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 extern "C" esp_err_t app_controller_post_key(input_source_t source, key_event_type_t type, int row, int col)

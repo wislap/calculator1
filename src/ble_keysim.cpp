@@ -1,7 +1,10 @@
 #include "ble_keysim.h"
 
-#include <assert.h>
-#include <string.h>
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 
 #include "esp_bt.h"
 #include "esp_log.h"
@@ -15,32 +18,34 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
-static const char *TAG = "ble_keysim";
-static const uint8_t PROTOCOL_MAGIC = 0xCA;
-static const uint8_t PROTOCOL_VERSION = 0x01;
-static const size_t KEY_PACKET_SIZE = 8;
+namespace {
 
-static uint8_t own_addr_type;
-static int last_seq = -1;
+constexpr const char *TAG = "ble_keysim";
+constexpr uint8_t PROTOCOL_MAGIC = 0xCA;
+constexpr uint8_t PROTOCOL_VERSION = 0x01;
+constexpr size_t KEY_PACKET_SIZE = 8;
 
-static const ble_uuid128_t service_uuid =
+uint8_t own_addr_type;
+int last_seq = -1;
+
+const ble_uuid128_t service_uuid =
     BLE_UUID128_INIT(0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0,
                      0x93, 0xf3, 0xa3, 0xb5, 0x01, 0x00, 0x40, 0x6e);
 
-static const ble_uuid128_t event_uuid =
+const ble_uuid128_t event_uuid =
     BLE_UUID128_INIT(0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0,
                      0x93, 0xf3, 0xa3, 0xb5, 0x02, 0x00, 0x40, 0x6e);
 
-static int gap_event(struct ble_gap_event *event, void *arg);
-static int event_access(uint16_t conn_handle, uint16_t attr_handle,
-                        struct ble_gatt_access_ctxt *ctxt, void *arg);
+int gap_event(struct ble_gap_event *event, void *arg);
+int event_access(uint16_t conn_handle, uint16_t attr_handle,
+                 struct ble_gatt_access_ctxt *ctxt, void *arg);
 
-static uint16_t crc16_ccitt(const uint8_t *data, size_t len)
+uint16_t crc16_ccitt(const uint8_t *data, size_t len)
 {
     uint16_t crc = 0xffff;
 
     for (size_t i = 0; i < len; ++i) {
-        crc ^= (uint16_t)data[i] << 8;
+        crc ^= static_cast<uint16_t>(data[i]) << 8;
         for (int bit = 0; bit < 8; ++bit) {
             if ((crc & 0x8000) != 0) {
                 crc = (crc << 1) ^ 0x1021;
@@ -53,26 +58,33 @@ static uint16_t crc16_ccitt(const uint8_t *data, size_t len)
     return crc;
 }
 
-static const struct ble_gatt_svc_def services[] = {
+ble_gatt_chr_def characteristics[] = {
     {
-        .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = &service_uuid.u,
-        .characteristics = (struct ble_gatt_chr_def[]) {
-            {
-                .uuid = &event_uuid.u,
-                .access_cb = event_access,
-                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
-            },
-            {0},
-        },
+        &event_uuid.u,
+        event_access,
+        nullptr,
+        nullptr,
+        BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+        0,
+        nullptr,
+        nullptr,
     },
-    {0},
+    {},
 };
 
-static void advertise(void)
+const ble_gatt_svc_def services[] = {
+    {
+        BLE_GATT_SVC_TYPE_PRIMARY,
+        &service_uuid.u,
+        nullptr,
+        characteristics,
+    },
+    {},
+};
+
+void advertise()
 {
-    struct ble_hs_adv_fields fields;
-    memset(&fields, 0, sizeof(fields));
+    ble_hs_adv_fields fields {};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
     fields.uuids128 = &service_uuid;
     fields.num_uuids128 = 1;
@@ -84,10 +96,9 @@ static void advertise(void)
         return;
     }
 
-    struct ble_hs_adv_fields rsp_fields;
-    memset(&rsp_fields, 0, sizeof(rsp_fields));
-    rsp_fields.name = (const uint8_t *)BLE_KEYSIM_DEVICE_NAME;
-    rsp_fields.name_len = strlen(BLE_KEYSIM_DEVICE_NAME);
+    ble_hs_adv_fields rsp_fields {};
+    rsp_fields.name = reinterpret_cast<const uint8_t *>(BLE_KEYSIM_DEVICE_NAME);
+    rsp_fields.name_len = std::strlen(BLE_KEYSIM_DEVICE_NAME);
     rsp_fields.name_is_complete = 1;
 
     rc = ble_gap_adv_rsp_set_fields(&rsp_fields);
@@ -96,12 +107,11 @@ static void advertise(void)
         return;
     }
 
-    struct ble_gap_adv_params params;
-    memset(&params, 0, sizeof(params));
+    ble_gap_adv_params params {};
     params.conn_mode = BLE_GAP_CONN_MODE_UND;
     params.disc_mode = BLE_GAP_DISC_MODE_GEN;
 
-    rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &params, gap_event, NULL);
+    rc = ble_gap_adv_start(own_addr_type, nullptr, BLE_HS_FOREVER, &params, gap_event, nullptr);
     if (rc != 0) {
         ESP_LOGE(TAG, "start advertising failed: rc=%d", rc);
     } else {
@@ -109,8 +119,9 @@ static void advertise(void)
     }
 }
 
-static int gap_event(struct ble_gap_event *event, void *arg)
+int gap_event(struct ble_gap_event *event, void *arg)
 {
+    (void)arg;
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
@@ -135,21 +146,24 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     }
 }
 
-static int event_access(uint16_t conn_handle, uint16_t attr_handle,
-                        struct ble_gatt_access_ctxt *ctxt, void *arg)
+int event_access(uint16_t conn_handle, uint16_t attr_handle,
+                 struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
         return BLE_ATT_ERR_UNLIKELY;
     }
 
-    uint8_t data[KEY_PACKET_SIZE];
+    std::array<uint8_t, KEY_PACKET_SIZE> data {};
     uint16_t len = 0;
-    int rc = ble_hs_mbuf_to_flat(ctxt->om, data, sizeof(data), &len);
+    int rc = ble_hs_mbuf_to_flat(ctxt->om, data.data(), data.size(), &len);
     if (rc != 0) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    if (len != sizeof(data)) {
-        ESP_LOGW(TAG, "invalid key packet length: len=%u expected=%u", len, (unsigned)sizeof(data));
+    if (len != data.size()) {
+        ESP_LOGW(TAG, "invalid key packet length: len=%u expected=%u", len, static_cast<unsigned>(data.size()));
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
     if (data[0] != PROTOCOL_MAGIC || data[1] != PROTOCOL_VERSION) {
@@ -157,8 +171,8 @@ static int event_access(uint16_t conn_handle, uint16_t attr_handle,
         return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
     }
 
-    uint16_t received_crc = (uint16_t)data[6] | ((uint16_t)data[7] << 8);
-    uint16_t expected_crc = crc16_ccitt(data, 6);
+    uint16_t received_crc = static_cast<uint16_t>(data[6]) | (static_cast<uint16_t>(data[7]) << 8);
+    uint16_t expected_crc = crc16_ccitt(data.data(), 6);
     if (received_crc != expected_crc) {
         ESP_LOGW(TAG, "invalid key packet crc: received=0x%04x expected=0x%04x", received_crc, expected_crc);
         return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
@@ -170,7 +184,7 @@ static int event_access(uint16_t conn_handle, uint16_t attr_handle,
         return 0;
     }
 
-    esp_err_t err = key_event_handle((key_event_type_t)data[3], data[4], data[5]);
+    esp_err_t err = key_event_handle(static_cast<key_event_type_t>(data[3]), data[4], data[5]);
     if (err != ESP_OK) {
         return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
     }
@@ -179,12 +193,12 @@ static int event_access(uint16_t conn_handle, uint16_t attr_handle,
     return 0;
 }
 
-static void on_reset(int reason)
+void on_reset(int reason)
 {
     ESP_LOGE(TAG, "BLE reset: reason=%d", reason);
 }
 
-static void on_sync(void)
+void on_sync()
 {
     int rc = ble_hs_util_ensure_addr(0);
     assert(rc == 0);
@@ -195,14 +209,17 @@ static void on_sync(void)
     advertise();
 }
 
-static void host_task(void *param)
+void host_task(void *param)
 {
+    (void)param;
     ESP_LOGI(TAG, "BLE host task started");
     nimble_port_run();
     nimble_port_freertos_deinit();
 }
 
-esp_err_t ble_keysim_init(void)
+} // namespace
+
+extern "C" esp_err_t ble_keysim_init(void)
 {
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
 

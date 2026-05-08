@@ -1,8 +1,9 @@
 #include "ssd1306.h"
 
-#include <ctype.h>
-#include <stdio.h>
-#include <string.h>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 
 #include "driver/i2c.h"
 #include "esp_log.h"
@@ -11,15 +12,17 @@
 #define OLED_I2C_PORT I2C_NUM_0
 #endif
 
-#define OLED_WIDTH 128
-#define OLED_HEIGHT 64
-#define OLED_PAGES (OLED_HEIGHT / 8)
+namespace {
 
-static const char *TAG = "ssd1306";
-static uint8_t framebuffer[OLED_WIDTH * OLED_PAGES];
-static bool oled_ready;
+constexpr const char *TAG = "ssd1306";
+constexpr size_t OLED_WIDTH = 128;
+constexpr size_t OLED_HEIGHT = 64;
+constexpr size_t OLED_PAGES = OLED_HEIGHT / 8;
 
-static const uint8_t FONT_5X7[][5] = {
+std::array<uint8_t, OLED_WIDTH * OLED_PAGES> framebuffer {};
+bool oled_ready;
+
+constexpr uint8_t FONT_5X7[][5] = {
     {0x00,0x00,0x00,0x00,0x00}, {0x00,0x00,0x5f,0x00,0x00}, {0x00,0x07,0x00,0x07,0x00},
     {0x14,0x7f,0x14,0x7f,0x14}, {0x24,0x2a,0x7f,0x2a,0x12}, {0x23,0x13,0x08,0x64,0x62},
     {0x36,0x49,0x55,0x22,0x50}, {0x00,0x05,0x03,0x00,0x00}, {0x00,0x1c,0x22,0x41,0x00},
@@ -54,26 +57,26 @@ static const uint8_t FONT_5X7[][5] = {
     {0x00,0x41,0x36,0x08,0x00}, {0x10,0x08,0x08,0x10,0x08},
 };
 
-static esp_err_t write_bytes(const uint8_t *data, size_t len)
+esp_err_t write_bytes(const uint8_t *data, size_t len)
 {
     return i2c_master_write_to_device(OLED_I2C_PORT, OLED_I2C_ADDR, data, len, pdMS_TO_TICKS(100));
 }
 
-static esp_err_t write_cmd(uint8_t cmd)
+esp_err_t write_cmd(uint8_t cmd)
 {
-    uint8_t data[] = {0x00, cmd};
-    return write_bytes(data, sizeof(data));
+    const std::array<uint8_t, 2> data {{0x00, cmd}};
+    return write_bytes(data.data(), data.size());
 }
 
-static esp_err_t write_data(const uint8_t *data, size_t len)
+esp_err_t write_data(const uint8_t *data, size_t len)
 {
-    uint8_t packet[17];
+    std::array<uint8_t, 17> packet {};
     packet[0] = 0x40;
 
     while (len > 0) {
         size_t chunk = len > 16 ? 16 : len;
-        memcpy(&packet[1], data, chunk);
-        esp_err_t err = write_bytes(packet, chunk + 1);
+        std::memcpy(&packet[1], data, chunk);
+        esp_err_t err = write_bytes(packet.data(), chunk + 1);
         if (err != ESP_OK) {
             return err;
         }
@@ -83,10 +86,10 @@ static esp_err_t write_data(const uint8_t *data, size_t len)
     return ESP_OK;
 }
 
-static esp_err_t flush(void)
+esp_err_t flush()
 {
-    for (uint8_t page = 0; page < OLED_PAGES; ++page) {
-        esp_err_t err = write_cmd(0xB0 | page);
+    for (size_t page = 0; page < OLED_PAGES; ++page) {
+        esp_err_t err = write_cmd(static_cast<uint8_t>(0xB0 | page));
         if (err != ESP_OK) {
             return err;
         }
@@ -100,7 +103,7 @@ static esp_err_t flush(void)
     return ESP_OK;
 }
 
-static void draw_char(uint8_t x, uint8_t page, char ch)
+void draw_char(uint8_t x, uint8_t page, char ch)
 {
     if (x >= OLED_WIDTH || page >= OLED_PAGES) {
         return;
@@ -110,7 +113,7 @@ static void draw_char(uint8_t x, uint8_t page, char ch)
     }
 
     const uint8_t *glyph = FONT_5X7[ch - 32];
-    uint16_t offset = page * OLED_WIDTH + x;
+    const size_t offset = static_cast<size_t>(page) * OLED_WIDTH + x;
     for (int i = 0; i < 5 && (x + i) < OLED_WIDTH; ++i) {
         framebuffer[offset + i] = glyph[i];
     }
@@ -119,7 +122,7 @@ static void draw_char(uint8_t x, uint8_t page, char ch)
     }
 }
 
-static void draw_text(uint8_t x, uint8_t page, const char *text)
+void draw_text(uint8_t x, uint8_t page, const char *text)
 {
     while (*text && x < OLED_WIDTH - 5) {
         draw_char(x, page, *text++);
@@ -127,22 +130,23 @@ static void draw_text(uint8_t x, uint8_t page, const char *text)
     }
 }
 
-esp_err_t ssd1306_clear(void)
+} // namespace
+
+extern "C" esp_err_t ssd1306_clear(void)
 {
-    memset(framebuffer, 0, sizeof(framebuffer));
+    framebuffer.fill(0);
     return oled_ready ? flush() : ESP_ERR_INVALID_STATE;
 }
 
-esp_err_t ssd1306_init(void)
+extern "C" esp_err_t ssd1306_init(void)
 {
-    i2c_config_t conf = {
-        .mode = I2C_MODE_MASTER,
-        .sda_io_num = OLED_SDA_GPIO,
-        .scl_io_num = OLED_SCL_GPIO,
-        .sda_pullup_en = GPIO_PULLUP_ENABLE,
-        .scl_pullup_en = GPIO_PULLUP_ENABLE,
-        .master.clk_speed = 400000,
-    };
+    i2c_config_t conf {};
+    conf.mode = I2C_MODE_MASTER;
+    conf.sda_io_num = OLED_SDA_GPIO;
+    conf.scl_io_num = OLED_SCL_GPIO;
+    conf.sda_pullup_en = GPIO_PULLUP_ENABLE;
+    conf.scl_pullup_en = GPIO_PULLUP_ENABLE;
+    conf.master.clk_speed = 400000;
 
     esp_err_t err = i2c_param_config(OLED_I2C_PORT, &conf);
     if (err != ESP_OK) {
@@ -154,17 +158,17 @@ esp_err_t ssd1306_init(void)
         return err;
     }
 
-    const uint8_t init_cmds[] = {
+    constexpr std::array<uint8_t, 28> init_cmds {{
         0xAE, 0x20, 0x00, 0xB0, 0xC8, 0x00, 0x10, 0x40,
         0x81, 0x7F, 0xA1, 0xA6, 0xA8, 0x3F, 0xA4, 0xD3,
         0x00, 0xD5, 0x80, 0xD9, 0xF1, 0xDA, 0x12, 0xDB,
         0x40, 0x8D, 0x14, 0xAF,
-    };
+    }};
 
-    for (size_t i = 0; i < sizeof(init_cmds); ++i) {
-        err = write_cmd(init_cmds[i]);
+    for (uint8_t cmd : init_cmds) {
+        err = write_cmd(cmd);
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "OLED init failed at cmd 0x%02x: %s", init_cmds[i], esp_err_to_name(err));
+            ESP_LOGW(TAG, "OLED init failed at cmd 0x%02x: %s", cmd, esp_err_to_name(err));
             oled_ready = false;
             return err;
         }
@@ -178,16 +182,16 @@ esp_err_t ssd1306_init(void)
     return flush();
 }
 
-esp_err_t ssd1306_render_model(const display_model_t *model)
+extern "C" esp_err_t ssd1306_render_model(const display_model_t *model)
 {
     if (!oled_ready) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (model == NULL) {
+    if (model == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    memset(framebuffer, 0, sizeof(framebuffer));
+    framebuffer.fill(0);
     draw_text(0, 0, model->title);
     draw_text(0, 2, model->line1);
     draw_text(0, 4, model->line2);
