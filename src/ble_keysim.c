@@ -16,7 +16,12 @@
 #include "services/gatt/ble_svc_gatt.h"
 
 static const char *TAG = "ble_keysim";
+static const uint8_t PROTOCOL_MAGIC = 0xCA;
+static const uint8_t PROTOCOL_VERSION = 0x01;
+static const size_t KEY_PACKET_SIZE = 8;
+
 static uint8_t own_addr_type;
+static int last_seq = -1;
 
 static const ble_uuid128_t service_uuid =
     BLE_UUID128_INIT(0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0,
@@ -29,6 +34,24 @@ static const ble_uuid128_t event_uuid =
 static int gap_event(struct ble_gap_event *event, void *arg);
 static int event_access(uint16_t conn_handle, uint16_t attr_handle,
                         struct ble_gatt_access_ctxt *ctxt, void *arg);
+
+static uint16_t crc16_ccitt(const uint8_t *data, size_t len)
+{
+    uint16_t crc = 0xffff;
+
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (int bit = 0; bit < 8; ++bit) {
+            if ((crc & 0x8000) != 0) {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+
+    return crc;
+}
 
 static const struct ble_gatt_svc_def services[] = {
     {
@@ -51,9 +74,6 @@ static void advertise(void)
     struct ble_hs_adv_fields fields;
     memset(&fields, 0, sizeof(fields));
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.name = (const uint8_t *)BLE_KEYSIM_DEVICE_NAME;
-    fields.name_len = strlen(BLE_KEYSIM_DEVICE_NAME);
-    fields.name_is_complete = 1;
     fields.uuids128 = &service_uuid;
     fields.num_uuids128 = 1;
     fields.uuids128_is_complete = 1;
@@ -61,6 +81,18 @@ static void advertise(void)
     int rc = ble_gap_adv_set_fields(&fields);
     if (rc != 0) {
         ESP_LOGE(TAG, "set advertising fields failed: rc=%d", rc);
+        return;
+    }
+
+    struct ble_hs_adv_fields rsp_fields;
+    memset(&rsp_fields, 0, sizeof(rsp_fields));
+    rsp_fields.name = (const uint8_t *)BLE_KEYSIM_DEVICE_NAME;
+    rsp_fields.name_len = strlen(BLE_KEYSIM_DEVICE_NAME);
+    rsp_fields.name_is_complete = 1;
+
+    rc = ble_gap_adv_rsp_set_fields(&rsp_fields);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "set scan response fields failed: rc=%d", rc);
         return;
     }
 
@@ -82,6 +114,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
+            last_seq = -1;
             ESP_LOGI(TAG, "BLE connected");
         } else {
             ESP_LOGW(TAG, "BLE connect failed: status=%d", event->connect.status);
@@ -107,19 +140,41 @@ static int event_access(uint16_t conn_handle, uint16_t attr_handle,
         return BLE_ATT_ERR_UNLIKELY;
     }
 
-    uint8_t data[4];
+    uint8_t data[KEY_PACKET_SIZE];
     uint16_t len = 0;
     int rc = ble_hs_mbuf_to_flat(ctxt->om, data, sizeof(data), &len);
     if (rc != 0) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    if (len != sizeof(data) || data[0] != 'C') {
-        ESP_LOGW(TAG, "invalid BLE key packet len=%u", len);
+    if (len != sizeof(data)) {
+        ESP_LOGW(TAG, "invalid key packet length: len=%u expected=%u", len, (unsigned)sizeof(data));
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
+    if (data[0] != PROTOCOL_MAGIC || data[1] != PROTOCOL_VERSION) {
+        ESP_LOGW(TAG, "invalid key packet header: magic=0x%02x version=%u", data[0], data[1]);
+        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    }
 
-    esp_err_t err = key_event_handle((key_event_type_t)data[1], data[2], data[3]);
-    return err == ESP_OK ? 0 : BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    uint16_t received_crc = (uint16_t)data[6] | ((uint16_t)data[7] << 8);
+    uint16_t expected_crc = crc16_ccitt(data, 6);
+    if (received_crc != expected_crc) {
+        ESP_LOGW(TAG, "invalid key packet crc: received=0x%04x expected=0x%04x", received_crc, expected_crc);
+        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    }
+
+    uint8_t seq = data[2];
+    if (last_seq == seq) {
+        ESP_LOGD(TAG, "duplicate key packet seq=%u", seq);
+        return 0;
+    }
+
+    esp_err_t err = key_event_handle((key_event_type_t)data[3], data[4], data[5]);
+    if (err != ESP_OK) {
+        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    }
+
+    last_seq = seq;
+    return 0;
 }
 
 static void on_reset(int reason)

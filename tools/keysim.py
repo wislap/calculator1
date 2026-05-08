@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import curses
+import json
+import re
+import subprocess
 import sys
 import threading
-import tkinter as tk
+import webbrowser
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Awaitable
 
 
@@ -33,6 +36,8 @@ SHORTCUTS: dict[str, tuple[int, int]] = {
 }
 
 EVENT_CODES = {"D": 1, "U": 2, "K": 3}
+PROTOCOL_MAGIC = 0xCA
+PROTOCOL_VERSION = 0x01
 
 
 def validate_position(row: int, col: int) -> None:
@@ -40,9 +45,74 @@ def validate_position(row: int, col: int) -> None:
         raise ValueError("row must be 1..4 and col must be 1..12")
 
 
-def packet(event: str, row: int, col: int) -> bytes:
+def crc16_ccitt(data: bytes) -> int:
+    crc = 0xFFFF
+    for value in data:
+        crc ^= value << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def packet(event: str, row: int, col: int, seq: int) -> bytes:
     validate_position(row, col)
-    return bytes((ord("C"), EVENT_CODES[event], row, col))
+    if event not in EVENT_CODES:
+        raise ValueError(f"unknown event type: {event}")
+
+    header = bytes((PROTOCOL_MAGIC, PROTOCOL_VERSION, seq & 0xFF, EVENT_CODES[event], row, col))
+    checksum = crc16_ccitt(header)
+    return header + checksum.to_bytes(2, "little")
+
+
+def find_cached_bluez_address(name: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["bluetoothctl", "devices"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    if result.returncode != 0:
+        return None
+
+    pattern = re.compile(r"^Device\s+([0-9A-Fa-f:]{17})\s+(.+)$")
+    for line in result.stdout.splitlines():
+        match = pattern.match(line.strip())
+        if match and match.group(2) == name:
+            return match.group(1)
+    return None
+
+
+def bluez_device_connected(address: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["bluetoothctl", "info", address],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+    return result.returncode == 0 and "\n\tConnected: yes\n" in result.stdout
+
+
+def disconnect_bluez_device(address: str) -> None:
+    subprocess.run(
+        ["bluetoothctl", "disconnect", address],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
 
 
 @dataclass
@@ -55,6 +125,7 @@ class KeyWriter:
     client: object | None = None
     loop: asyncio.AbstractEventLoop | None = None
     thread: threading.Thread | None = None
+    seq: int = 0
 
     @classmethod
     def open(cls, address: str | None, name: str, timeout: float, dry_run: bool) -> "KeyWriter":
@@ -80,36 +151,52 @@ class KeyWriter:
             raise SystemExit("error: install bleak first: python3 -m pip install bleak") from exc
 
         target = self.address
+        device = None
         if target is None:
-            print(f"Scanning for BLE device named {self.name!r}...", file=sys.stderr)
-            device = await BleakScanner.find_device_by_filter(
-                lambda dev, adv: dev.name == self.name or adv.local_name == self.name,
-                timeout=self.timeout,
-            )
-            if device is None:
-                raise SystemExit(f"error: BLE device {self.name!r} not found")
-            target = device.address
+            cached = find_cached_bluez_address(self.name)
+            if cached is not None:
+                print(f"Using cached BLE device {self.name!r} at {cached}", file=sys.stderr)
+                target = cached
+        if target is not None and bluez_device_connected(target):
+            print(f"Disconnecting stale BlueZ connection to {target}...", file=sys.stderr)
+            disconnect_bluez_device(target)
+            await asyncio.sleep(1.0)
 
-        client = BleakClient(target, timeout=self.timeout)
+        print(f"Scanning for BLE device {target or self.name!r}...", file=sys.stderr)
+        device = await BleakScanner.find_device_by_filter(
+            lambda dev, adv: (
+                (target is not None and dev.address.upper() == target.upper())
+                or dev.name == self.name
+                or adv.local_name == self.name
+                or SERVICE_UUID.lower() in [uuid.lower() for uuid in adv.service_uuids]
+            ),
+            timeout=self.timeout,
+        )
+        if device is None:
+            hint = f" Try: bluetoothctl disconnect {target}" if target is not None else ""
+            raise SystemExit(f"error: BLE device {target or self.name!r} not found after scanning.{hint}")
+        target = device.address
+
+        print(f"Connecting to BLE device {target}...", file=sys.stderr)
+        client = BleakClient(device, timeout=self.timeout)
         await client.connect()
         if not client.is_connected:
             raise SystemExit("error: BLE connection failed")
         self.client = client
 
-    async def _send(self, event: str, row: int, col: int) -> None:
-        assert self.client is not None
-        await self.client.write_gatt_char(EVENT_UUID, packet(event, row, col), response=True)
+    def make_packet(self, event: str, row: int, col: int) -> bytes:
+        payload = packet(event, row, col, self.seq)
+        self.seq = (self.seq + 1) & 0xFF
+        return payload
 
     def send_event(self, event: str, row: int, col: int) -> str:
-        payload = packet(event, row, col)
+        payload = self.make_packet(event, row, col)
         label = KEYMAP[row - 1][col - 1]
         if self.dry_run:
-            return f"dry-run: {payload.hex(' ')} {event} {row} {col} -> {label}"
-        self._run(self._send(event, row, col))
+            return f"dry-run: {payload.hex(' ')} seq={payload[2]} {event} {row} {col} -> {label}"
+        assert self.client is not None
+        self._run(self.client.write_gatt_char(EVENT_UUID, payload, response=True))
         return f"sent: {event} {row} {col} -> {label}"
-
-    def send_key(self, row: int, col: int) -> str:
-        return self.send_event("K", row, col)
 
     def close(self) -> None:
         if self.client is not None:
@@ -123,182 +210,308 @@ class KeyWriter:
             self.thread = None
 
 
-def draw(stdscr: curses.window, selected_row: int, selected_col: int, status: str) -> None:
-    stdscr.erase()
-    stdscr.addstr(0, 0, "4x12 calculator BLE key simulator")
-    stdscr.addstr(1, 0, "Arrows move, Enter/Space sends, direct keys send numbers/operators, q exits.")
-    stdscr.addstr(3, 0, "        Keypad 1             ||      Keypad 2       ||      Keypad 3")
+WEB_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Calculator BLE Key Simulator</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f7f7f3;
+  --ink: #1d2329;
+  --muted: #64707d;
+  --line: #c9cfd4;
+  --key: #ffffff;
+  --key-pressed: #9fd0ff;
+  --group: #eef2f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #181b1f;
+    --ink: #eef1f4;
+    --muted: #a5adb6;
+    --line: #3f4750;
+    --key: #242a30;
+    --key-pressed: #2369a1;
+    --group: #20262c;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--ink);
+  font: 14px/1.4 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+main {
+  width: min(1160px, calc(100vw - 24px));
+  margin: 0 auto;
+  padding: 16px 0 20px;
+}
+header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 4px 0 14px;
+}
+h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: 0;
+}
+#status {
+  min-width: 220px;
+  text-align: right;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pads {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(220px, 1fr));
+  gap: 56px;
+  align-items: start;
+}
+.pad {
+  min-width: 0;
+}
+.group {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  background: var(--group);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  text-align: center;
+  margin-bottom: 6px;
+}
+.keys {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(52px, 1fr));
+  gap: 6px;
+}
+.key {
+  height: 58px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--key);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+}
+.key:active,
+.key.pressed {
+  background: var(--key-pressed);
+  transform: translateY(1px);
+}
+@media (max-width: 760px) {
+  main { width: calc(100vw - 12px); padding-top: 8px; }
+  header { display: block; }
+  #status { min-width: 0; text-align: left; margin-top: 4px; }
+  .pads { gap: 14px; grid-template-columns: 1fr; }
+  .keys { gap: 4px; grid-template-columns: repeat(4, minmax(42px, 1fr)); }
+  .key { height: 44px; padding: 0; font-size: 11px; }
+  .group { font-size: 10px; padding: 4px 2px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Calculator BLE Key Simulator</h1>
+    <div id="status">ready</div>
+  </header>
+  <section class="pads" id="board"></section>
+</main>
+<script>
+const keymap = __KEYMAP__;
+const shortcuts = __SHORTCUTS__;
+const board = document.getElementById("board");
+const statusEl = document.getElementById("status");
+const held = new Set();
+const buttons = new Map();
 
-    cell_w = 8
-    start_y = 5
-    for r, row in enumerate(KEYMAP):
-        x = 0
-        for c, label in enumerate(row):
-            if c in (4, 8):
-                stdscr.addstr(start_y + r, x, "|| ")
-                x += 3
-            attr = curses.A_REVERSE if (r == selected_row and c == selected_col) else curses.A_NORMAL
-            stdscr.addstr(start_y + r, x, f"{label:^{cell_w - 1}}", attr)
-            x += cell_w
+function setStatus(text) {
+  statusEl.textContent = text;
+}
 
-    stdscr.addstr(start_y + 6, 0, status[: curses.COLS - 1])
-    stdscr.refresh()
+async function send(eventType, row, col) {
+  const response = await fetch("/event", {
+    method: "POST",
+    headers: {"content-type": "application/json"},
+    body: JSON.stringify({event: eventType, row, col}),
+  });
+  const data = await response.json();
+  setStatus(data.status || data.error || "sent");
+}
+
+function keyId(row, col) {
+  return `${row}:${col}`;
+}
+
+function press(row, col) {
+  const id = keyId(row, col);
+  if (held.has(id)) return;
+  held.add(id);
+  buttons.get(id)?.classList.add("pressed");
+  send("D", row, col).catch(error => setStatus(String(error)));
+}
+
+function release(row, col) {
+  const id = keyId(row, col);
+  if (!held.has(id)) return;
+  held.delete(id);
+  buttons.get(id)?.classList.remove("pressed");
+  send("U", row, col).catch(error => setStatus(String(error)));
+}
+
+function makeButton(row, col, label) {
+    const button = document.createElement("button");
+    button.className = "key";
+    button.textContent = label;
+    button.addEventListener("pointerdown", event => {
+      event.preventDefault();
+      button.setPointerCapture(event.pointerId);
+      press(row, col);
+    });
+    button.addEventListener("pointerup", event => {
+      event.preventDefault();
+      release(row, col);
+    });
+    button.addEventListener("pointercancel", () => release(row, col));
+    button.addEventListener("lostpointercapture", () => release(row, col));
+    buttons.set(keyId(row, col), button);
+    return button;
+}
+
+function addPad(name, startCol) {
+  const pad = document.createElement("section");
+  pad.className = "pad";
+
+  const title = document.createElement("div");
+  title.className = "group";
+  title.textContent = name;
+  pad.appendChild(title);
+
+  const keys = document.createElement("div");
+  keys.className = "keys";
+  for (let r = 0; r < keymap.length; r++) {
+    for (let c = startCol; c < startCol + 4; c++) {
+      keys.appendChild(makeButton(r + 1, c + 1, keymap[r][c]));
+    }
+  }
+  pad.appendChild(keys);
+  board.appendChild(pad);
+}
+
+addPad("Control / Navigation", 0);
+addPad("Main Input", 4);
+addPad("Science / Functions", 8);
+
+window.addEventListener("keydown", event => {
+  if (event.repeat) return;
+  const pos = shortcuts[event.key];
+  if (!pos) return;
+  event.preventDefault();
+  press(pos[0], pos[1]);
+});
+
+window.addEventListener("keyup", event => {
+  const pos = shortcuts[event.key];
+  if (!pos) return;
+  event.preventDefault();
+  release(pos[0], pos[1]);
+});
+
+window.addEventListener("beforeunload", () => {
+  navigator.sendBeacon("/release-all");
+});
+</script>
+</body>
+</html>
+"""
 
 
-def run_curses(stdscr: curses.window, writer: KeyWriter) -> None:
-    curses.curs_set(0)
-    stdscr.keypad(True)
-    row = 0
-    col = 0
-    status = "ready"
+def make_web_handler(writer: KeyWriter) -> type[BaseHTTPRequestHandler]:
+    keymap_json = json.dumps(KEYMAP)
+    shortcuts_json = json.dumps(SHORTCUTS)
+    page = WEB_PAGE.replace("__KEYMAP__", keymap_json).replace("__SHORTCUTS__", shortcuts_json)
 
-    while True:
-        draw(stdscr, row, col, status)
-        key = stdscr.get_wch()
-
-        if key in ("q", "Q"):
+    class KeysimWebHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
             return
-        if key == curses.KEY_UP:
-            row = max(0, row - 1)
-        elif key == curses.KEY_DOWN:
-            row = min(3, row + 1)
-        elif key == curses.KEY_LEFT:
-            col = max(0, col - 1)
-        elif key == curses.KEY_RIGHT:
-            col = min(11, col + 1)
-        elif key in ("\n", "\r", " "):
-            status = writer.send_key(row + 1, col + 1)
-        elif isinstance(key, str) and key in SHORTCUTS:
-            send_row, send_col = SHORTCUTS[key]
-            row = send_row - 1
-            col = send_col - 1
-            status = writer.send_key(send_row, send_col)
-        else:
-            status = f"ignored: {key!r}"
+
+        def send_json(self, status: int, payload: dict[str, str]) -> None:
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path != "/":
+                self.send_error(404)
+                return
+            body = page.encode()
+            self.send_response(200)
+            self.send_header("content-type", "text/html; charset=utf-8")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            if self.path == "/release-all":
+                for row, col in list(getattr(self.server, "held_keys", set())):
+                    writer.send_event("U", row, col)
+                getattr(self.server, "held_keys", set()).clear()
+                self.send_json(200, {"status": "released"})
+                return
+
+            if self.path != "/event":
+                self.send_error(404)
+                return
+
+            try:
+                length = int(self.headers.get("content-length", "0"))
+                data = json.loads(self.rfile.read(length).decode())
+                event = data["event"]
+                row = int(data["row"])
+                col = int(data["col"])
+                status = writer.send_event(event, row, col)
+                held_keys = getattr(self.server, "held_keys", set())
+                if event == "D":
+                    held_keys.add((row, col))
+                elif event in {"U", "K"}:
+                    held_keys.discard((row, col))
+                self.send_json(200, {"status": status})
+            except Exception as exc:
+                self.send_json(400, {"error": str(exc)})
+
+    return KeysimWebHandler
 
 
-def run_plain(writer: KeyWriter) -> None:
-    print("4x12 calculator BLE key simulator")
-    print("Input: '<row> <col>', 'd <row> <col>', 'u <row> <col>', direct key, or 'q'.")
-
-    while True:
-        try:
-            text = input("> ").strip()
-        except EOFError:
-            print()
-            return
-
-        if not text:
-            continue
-        if text.lower() in {"q", "quit", "exit"}:
-            return
-
-        try:
-            if text in SHORTCUTS:
-                row, col = SHORTCUTS[text]
-                print(writer.send_key(row, col))
-                continue
-
-            parts = text.replace(",", " ").split()
-            if len(parts) == 3 and parts[0].lower() in {"d", "down", "u", "up"}:
-                event = "D" if parts[0].lower() in {"d", "down"} else "U"
-                print(writer.send_event(event, int(parts[1]), int(parts[2])))
-                continue
-
-            if len(parts) == 2:
-                print(writer.send_key(int(parts[0]), int(parts[1])))
-                continue
-        except ValueError as exc:
-            print(f"error: {exc}")
-            continue
-
-        print("error: unknown input")
-
-
-class KeysimWindow:
-    def __init__(self, writer: KeyWriter) -> None:
-        self.writer = writer
-        self.root = tk.Tk()
-        self.root.title("Calculator BLE Key Simulator")
-        self.status = tk.StringVar(value="ready")
-        self.held: set[tuple[int, int]] = set()
-        self.buttons: dict[tuple[int, int], tk.Button] = {}
-
-        self.root.bind("<KeyPress>", self.on_key_press)
-        self.root.bind("<KeyRelease>", self.on_key_release)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-        self.build_grid()
-
-    def build_grid(self) -> None:
-        tk.Label(self.root, text="4x12 Calculator BLE Key Simulator", font=("sans", 14, "bold"),
-                 padx=12, pady=8).grid(row=0, column=0, columnspan=14, sticky="we")
-
-        for index, name in enumerate(("Control / Navigation", "Main Input", "Science / Functions")):
-            tk.Label(self.root, text=name, font=("sans", 10, "bold")).grid(
-                row=1, column=index * 5, columnspan=4, sticky="we", padx=4,
-            )
-
-        for r, row_values in enumerate(KEYMAP, start=1):
-            grid_col = 0
-            for c, label in enumerate(row_values, start=1):
-                if c in (5, 9):
-                    tk.Frame(self.root, width=2, bg="#777").grid(row=r + 1, column=grid_col, sticky="ns", padx=5)
-                    grid_col += 1
-
-                button = tk.Button(self.root, text=label, width=8, height=2, relief=tk.RAISED,
-                                   bg="#f0f0f0", activebackground="#d8e8ff")
-                button.grid(row=r + 1, column=grid_col, padx=2, pady=2, sticky="nsew")
-                button.bind("<ButtonPress-1>", lambda _event, rr=r, cc=c: self.press(rr, cc))
-                button.bind("<ButtonRelease-1>", lambda _event, rr=r, cc=c: self.release(rr, cc))
-                button.bind("<Leave>", lambda _event, rr=r, cc=c: self.release(rr, cc))
-                self.buttons[(r, c)] = button
-                grid_col += 1
-
-        tk.Label(self.root, textvariable=self.status, anchor="w", padx=8, pady=6).grid(
-            row=7, column=0, columnspan=14, sticky="we",
-        )
-        tk.Label(self.root, text="Mouse press sends BLE down, release sends BLE up.",
-                 anchor="w", padx=8, fg="#444").grid(row=8, column=0, columnspan=14, sticky="we")
-
-        for col in range(14):
-            self.root.columnconfigure(col, weight=1)
-
-    def set_button_state(self, row: int, col: int, pressed: bool) -> None:
-        button = self.buttons.get((row, col))
-        if button is not None:
-            button.configure(relief=tk.SUNKEN if pressed else tk.RAISED, bg="#9fd0ff" if pressed else "#f0f0f0")
-
-    def press(self, row: int, col: int) -> None:
-        key = (row, col)
-        if key in self.held:
-            return
-        self.held.add(key)
-        self.set_button_state(row, col, True)
-        self.status.set(self.writer.send_event("D", row, col))
-
-    def release(self, row: int, col: int) -> None:
-        key = (row, col)
-        if key not in self.held:
-            return
-        self.held.remove(key)
-        self.set_button_state(row, col, False)
-        self.status.set(self.writer.send_event("U", row, col))
-
-    def on_key_press(self, event: tk.Event) -> None:
-        if event.char in SHORTCUTS:
-            self.press(*SHORTCUTS[event.char])
-
-    def on_key_release(self, event: tk.Event) -> None:
-        if event.char in SHORTCUTS:
-            self.release(*SHORTCUTS[event.char])
-
-    def close(self) -> None:
-        for row, col in list(self.held):
-            self.writer.send_event("U", row, col)
-        self.root.destroy()
-
-    def run(self) -> None:
-        self.root.mainloop()
+def run_web(writer: KeyWriter, host: str, port: int) -> None:
+    server = ThreadingHTTPServer((host, port), make_web_handler(writer))
+    server.held_keys = set()
+    url = f"http://{host}:{server.server_port}/"
+    print(f"Web GUI: {url}")
+    webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print()
+    finally:
+        for row, col in list(server.held_keys):
+            writer.send_event("U", row, col)
+        server.server_close()
 
 
 def parse_args() -> argparse.Namespace:
@@ -307,9 +520,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--name", default=DEVICE_NAME, help=f"BLE device name, default: {DEVICE_NAME!r}")
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--dry-run", action="store_true", help="do not use BLE, only show packets")
-    parser.add_argument("--send", nargs=2, metavar=("ROW", "COL"), type=int, help="send one click and exit")
-    parser.add_argument("--plain", action="store_true", help="use a simple line-based UI")
-    parser.add_argument("--curses", action="store_true", help="use terminal grid UI")
+    parser.add_argument("--host", default="127.0.0.1", help="web server host")
+    parser.add_argument("--port", type=int, default=8765, help="web server port")
     return parser.parse_args()
 
 
@@ -317,18 +529,7 @@ def main() -> int:
     args = parse_args()
     writer = KeyWriter.open(args.address, args.name, args.timeout, args.dry_run)
     try:
-        if args.send:
-            print(writer.send_key(args.send[0], args.send[1]))
-        elif args.plain:
-            run_plain(writer)
-        elif args.curses:
-            curses.wrapper(run_curses, writer)
-        else:
-            try:
-                KeysimWindow(writer).run()
-            except tk.TclError as exc:
-                print(f"tk unavailable ({exc}); falling back to plain mode.", file=sys.stderr)
-                run_plain(writer)
+        run_web(writer, args.host, args.port)
         return 0
     finally:
         writer.close()

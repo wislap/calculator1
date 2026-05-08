@@ -21,21 +21,30 @@ Event characteristic UUID:
 6e400002-b5a3-f393-e0a9-e50e24dcca9e
 ```
 
-The host writes a 4-byte packet to the event characteristic:
+The host writes an 8-byte protocol-v1 packet to the event characteristic:
 
 ```text
-byte 0: 'C'
-byte 1: event type, 1 = down, 2 = up, 3 = click
-byte 2: row, 1..4
-byte 3: column, 1..12
+byte 0: magic, 0xCA
+byte 1: protocol version, 0x01
+byte 2: sequence number, 0..255
+byte 3: event type, 1 = down, 2 = up, 3 = click
+byte 4: row, 1..4
+byte 5: column, 1..12
+byte 6: CRC16-CCITT low byte
+byte 7: CRC16-CCITT high byte
 ```
+
+The CRC is calculated over bytes 0..5 with initial value `0xffff` and
+polynomial `0x1021`. The firmware rejects packets with a bad length, magic,
+version, CRC, event type, row, or column. A repeated sequence number is accepted
+but ignored so a retried BLE write does not trigger the same key twice.
 
 Examples:
 
 ```text
-43 01 01 01   # SHIFT down
-43 02 01 01   # SHIFT up
-43 03 01 05   # click 7
+ca 01 00 01 01 01 53 88   # SHIFT down, seq 0
+ca 01 01 02 01 01 b7 a7   # SHIFT up, seq 1
+ca 01 02 03 01 05 df 4b   # click 7, seq 2
 ```
 
 ## Firmware
@@ -63,34 +72,28 @@ Install the BLE client dependency:
 python3 -m pip install bleak
 ```
 
-Run the graphical UI:
+Run the web GUI:
 
 ```bash
 python3 tools/keysim.py
 ```
 
-Run without hardware first:
+It opens a local browser UI at:
+
+```text
+http://127.0.0.1:8765/
+```
+
+Run the same UI without hardware first:
 
 ```bash
 python3 tools/keysim.py --dry-run
 ```
 
-Send one key:
+If the default port is occupied:
 
 ```bash
-python3 tools/keysim.py --send 1 5
-```
-
-Use the fallback line UI:
-
-```bash
-python3 tools/keysim.py --plain
-```
-
-Use the terminal grid UI:
-
-```bash
-python3 tools/keysim.py --curses
+python3 tools/keysim.py --port 8876
 ```
 
 If device discovery is slow or ambiguous, pass the BLE address directly:
