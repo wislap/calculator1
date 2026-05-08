@@ -248,6 +248,10 @@ WEB_PAGE = """<!doctype html>
   --key: #ffffff;
   --key-pressed: #9fd0ff;
   --group: #eef2f5;
+  --screen: #101418;
+  --screen-ink: #d9f6e8;
+  --screen-muted: #77a895;
+  --accent: #2f7dd1;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -258,6 +262,10 @@ WEB_PAGE = """<!doctype html>
     --key: #242a30;
     --key-pressed: #2369a1;
     --group: #20262c;
+    --screen: #080b0d;
+    --screen-ink: #d7ffec;
+    --screen-muted: #77a895;
+    --accent: #75b7ff;
   }
 }
 * { box-sizing: border-box; }
@@ -269,7 +277,7 @@ body {
   font: 14px/1.4 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 main {
-  width: min(1160px, calc(100vw - 24px));
+  width: min(1240px, calc(100vw - 24px));
   margin: 0 auto;
   padding: 16px 0 20px;
 }
@@ -279,6 +287,131 @@ header {
   justify-content: space-between;
   gap: 16px;
   padding: 4px 0 14px;
+}
+.workbench {
+  display: grid;
+  grid-template-columns: minmax(680px, 1.45fr) minmax(420px, 0.9fr);
+  gap: 22px;
+  align-items: start;
+}
+.display-rig {
+  display: grid;
+  grid-template-columns: minmax(132px, 0.8fr) minmax(300px, 1.55fr) minmax(132px, 0.8fr);
+  gap: 12px;
+  align-items: center;
+}
+.screen-wrap {
+  min-width: 0;
+}
+.screen-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  margin-bottom: 6px;
+  text-align: center;
+}
+.screen {
+  border: 1px solid #0b0e11;
+  background: var(--screen);
+  color: var(--screen-ink);
+  box-shadow: inset 0 0 0 2px rgba(255,255,255,0.04);
+  overflow: hidden;
+}
+.mini-screen {
+  aspect-ratio: 2.35 / 1;
+  padding: 10px;
+  font: 13px/1.25 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  display: grid;
+  grid-template-rows: repeat(4, 1fr);
+  align-items: center;
+}
+.tft-screen {
+  aspect-ratio: 5 / 4;
+  padding: 12px;
+  font: 13px/1.3 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  display: grid;
+  grid-template-rows: 18px minmax(96px, auto) 1fr 34px;
+  gap: 8px;
+}
+.screen-main,
+.mini-line {
+  font-size: 13px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mini-line.muted {
+  color: var(--screen-muted);
+}
+.tft-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--screen-muted);
+  font-size: 12px;
+}
+.math-area {
+  min-height: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  overflow: auto;
+  font-family: "STIX Two Math", "Cambria Math", "Times New Roman", serif;
+  font-size: 26px;
+  line-height: 1.12;
+  color: var(--screen-ink);
+  padding-top: 2px;
+}
+.math-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.tft-body {
+  min-height: 0;
+}
+.frac {
+  display: inline-grid;
+  grid-template-rows: auto 1px auto;
+  align-items: center;
+  justify-items: center;
+  min-width: 24px;
+  margin: 0 2px;
+  vertical-align: middle;
+}
+.frac-line {
+  width: 100%;
+  border-top: 2px solid currentColor;
+}
+.frac-num,
+.frac-den {
+  padding: 0 4px;
+  font-size: 0.78em;
+}
+.cursor {
+  display: inline-block;
+  width: 2px;
+  height: 1.15em;
+  background: var(--screen-ink);
+  transform: translateY(0.12em);
+}
+.tft-bottom {
+  display: flex;
+  justify-content: flex-end;
+  align-items: end;
+  gap: 8px;
+  min-width: 0;
+}
+.answer {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: "STIX Two Math", "Cambria Math", "Times New Roman", serif;
+  font-size: 20px;
+  font-weight: 700;
 }
 h1 {
   margin: 0;
@@ -295,7 +428,7 @@ h1 {
 .pads {
   display: grid;
   grid-template-columns: repeat(3, minmax(220px, 1fr));
-  gap: 56px;
+  gap: 18px;
   align-items: start;
 }
 .pad {
@@ -337,6 +470,13 @@ h1 {
   main { width: calc(100vw - 12px); padding-top: 8px; }
   header { display: block; }
   #status { min-width: 0; text-align: left; margin-top: 4px; }
+  .workbench { grid-template-columns: 1fr; gap: 14px; }
+  .display-rig { grid-template-columns: 1fr 1.4fr 1fr; gap: 6px; }
+  .mini-screen { padding: 6px; font-size: 9px; }
+  .tft-screen { padding: 8px; }
+  .math-area { font-size: 18px; }
+  .answer { font-size: 14px; }
+  .mini-line { font-size: 9px; }
   .pads { gap: 14px; grid-template-columns: 1fr; }
   .keys { gap: 4px; grid-template-columns: repeat(4, minmax(42px, 1fr)); }
   .key { height: 44px; padding: 0; font-size: 11px; }
@@ -350,7 +490,43 @@ h1 {
     <h1>Calculator BLE Key Simulator</h1>
     <div id="status">ready</div>
   </header>
-  <section class="pads" id="board"></section>
+  <section class="workbench">
+    <section class="pads" id="board"></section>
+    <section class="display-rig" aria-label="virtual displays">
+      <div class="screen-wrap">
+        <div class="screen-label">OLED A</div>
+        <div class="screen mini-screen" id="oled-status">
+          <div class="mini-line" data-field="left1">CALC EX</div>
+          <div class="mini-line" data-field="left2">RAD</div>
+          <div class="mini-line muted" data-field="left3">SHIFT off</div>
+          <div class="mini-line muted" data-field="left4">BLE ready</div>
+        </div>
+      </div>
+      <div class="screen-wrap">
+        <div class="screen-label">1.8 TFT</div>
+        <div class="screen tft-screen" id="tft-main">
+          <div class="tft-top">
+            <span data-field="tftMode">EX</span>
+            <span data-field="tftAngle">RAD</span>
+          </div>
+          <div class="math-area" data-field="expr"></div>
+          <div class="tft-body"></div>
+          <div class="tft-bottom">
+            <div class="answer" data-field="answer">0</div>
+          </div>
+        </div>
+      </div>
+      <div class="screen-wrap">
+        <div class="screen-label">OLED B</div>
+        <div class="screen mini-screen" id="oled-context">
+          <div class="mini-line" data-field="right1">ANS --</div>
+          <div class="mini-line" data-field="right2">Key --</div>
+          <div class="mini-line muted" data-field="right3">x --</div>
+          <div class="mini-line muted" data-field="right4">f(x) --</div>
+        </div>
+      </div>
+    </section>
+  </section>
 </main>
 <script>
 const keymap = __KEYMAP__;
@@ -359,10 +535,142 @@ const board = document.getElementById("board");
 const statusEl = document.getElementById("status");
 const held = new Set();
 const buttons = new Map();
+const screenFields = Object.fromEntries(
+  [...document.querySelectorAll("[data-field]")].map(node => [node.dataset.field, node])
+);
+const appModel = {
+  mode: "CALC",
+  exact: true,
+  angle: "RAD",
+  tokens: [],
+  ans: "--",
+  lastKey: "--",
+  shift: false,
+  editingDenominator: false,
+};
 let sendQueue = Promise.resolve();
 
 function setStatus(text) {
   statusEl.textContent = text;
+}
+
+function setField(name, text) {
+  const node = screenFields[name];
+  if (node) node.textContent = text;
+}
+
+function fractionNode(numerator, denominator) {
+  const frac = document.createElement("span");
+  frac.className = "frac";
+  const num = document.createElement("span");
+  num.className = "frac-num";
+  num.textContent = numerator || " ";
+  const line = document.createElement("span");
+  line.className = "frac-line";
+  const den = document.createElement("span");
+  den.className = "frac-den";
+  den.textContent = denominator || " ";
+  frac.append(num, line, den);
+  return frac;
+}
+
+function expressionText() {
+  return appModel.tokens.map(token => token.type === "frac" ? `${token.num}/${token.den}` : token.text).join("");
+}
+
+function appendMathText(text) {
+  const last = appModel.tokens[appModel.tokens.length - 1];
+  if (appModel.editingDenominator && last?.type === "frac") {
+    last.den = last.den.trim() ? `${last.den}${text}` : text;
+    return;
+  }
+  appModel.tokens.push({type: "text", text});
+}
+
+function renderExpression() {
+  const area = screenFields.expr;
+  if (!area) return;
+  area.replaceChildren();
+  const row = document.createElement("div");
+  row.className = "math-row";
+  if (appModel.tokens.length === 0) {
+    const zero = document.createElement("span");
+    zero.textContent = "0";
+    row.appendChild(zero);
+  } else {
+    for (const token of appModel.tokens) {
+      if (token.type === "frac") {
+        row.appendChild(fractionNode(token.num, token.den));
+      } else {
+        const span = document.createElement("span");
+        span.textContent = token.text;
+        row.appendChild(span);
+      }
+    }
+  }
+  const cursor = document.createElement("span");
+  cursor.className = "cursor";
+  row.appendChild(cursor);
+  area.appendChild(row);
+}
+
+function renderVirtualDisplays() {
+  setField("left1", `${appModel.mode} ${appModel.exact ? "EX" : "AP"}`);
+  setField("left2", appModel.angle);
+  setField("left3", `SHIFT ${appModel.shift ? "on" : "off"}`);
+  setField("left4", held.size ? `${held.size} held` : "BLE");
+  setField("tftMode", appModel.exact ? "EXACT" : "APPROX");
+  setField("tftAngle", appModel.angle);
+  setField("answer", appModel.ans === "--" ? "0" : appModel.ans);
+  setField("right1", `ANS ${appModel.ans}`);
+  setField("right2", `KEY ${appModel.lastKey}`);
+  setField("right3", appModel.mode === "SETTINGS" ? "SETTINGS" : "x --");
+  setField("right4", appModel.mode === "KEYMAP" ? "KEYMAP" : "f(x) --");
+  renderExpression();
+}
+
+function applyVirtualKey(label, pressed) {
+  appModel.lastKey = pressed ? label : `${label} up`;
+  if (!pressed) {
+    renderVirtualDisplays();
+    return;
+  }
+  if (/^[0-9.]$/.test(label)) {
+    appendMathText(label);
+  } else if (["+", "-", "*", "^", "(", ")"].includes(label)) {
+    appModel.editingDenominator = false;
+    appendMathText(label);
+  } else if (label === "/") {
+    const numerator = expressionText() || " ";
+    appModel.tokens = [{type: "frac", num: numerator, den: " "}];
+    appModel.editingDenominator = true;
+  } else if (["sin", "cos", "tan", "log", "ln", "sqrt"].includes(label)) {
+    appendMathText(`${label}(`);
+  } else if (label === "pi" || label === "e") {
+    appendMathText(label);
+  } else if (label === "BACK") {
+    const last = appModel.tokens[appModel.tokens.length - 1];
+    if (appModel.editingDenominator && last?.type === "frac" && last.den.trim()) {
+      last.den = last.den.slice(0, -1) || " ";
+    } else {
+      appModel.tokens.pop();
+      appModel.editingDenominator = false;
+    }
+  } else if (label === "=") {
+    appModel.ans = expressionText() || "0";
+    appModel.editingDenominator = false;
+  } else if (label === "EXACT") {
+    appModel.exact = !appModel.exact;
+  } else if (label === "SHIFT") {
+    appModel.shift = !appModel.shift;
+  } else if (label === "MODE") {
+    appModel.mode = appModel.mode === "CALC" ? "SETTINGS" : "CALC";
+  } else if (label === "KEYMAP") {
+    appModel.mode = appModel.mode === "KEYMAP" ? "CALC" : "KEYMAP";
+  } else if (label === "ANS") {
+    appendMathText("ANS");
+  }
+  renderVirtualDisplays();
 }
 
 async function sendNow(eventType, row, col) {
@@ -391,6 +699,7 @@ function press(row, col) {
   if (held.has(id)) return;
   held.add(id);
   buttons.get(id)?.classList.add("pressed");
+  applyVirtualKey(keymap[row - 1][col - 1], true);
   send("D", row, col);
 }
 
@@ -399,6 +708,7 @@ function release(row, col) {
   if (!held.has(id)) return;
   held.delete(id);
   buttons.get(id)?.classList.remove("pressed");
+  applyVirtualKey(keymap[row - 1][col - 1], false);
   send("U", row, col);
 }
 
@@ -444,6 +754,7 @@ function addPad(name, startCol) {
 addPad("Control / Navigation", 0);
 addPad("Main Input", 4);
 addPad("Science / Functions", 8);
+renderVirtualDisplays();
 
 window.addEventListener("keydown", event => {
   if (event.repeat) return;
