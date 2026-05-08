@@ -178,18 +178,19 @@ esp_err_t ssd1306_init(void)
     return flush();
 }
 
-esp_err_t ssd1306_show_key(int row, int col, const char *label, bool pressed)
+esp_err_t ssd1306_render_model(const display_model_t *model)
 {
     if (!oled_ready) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (model == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
 
-    char line[24];
     memset(framebuffer, 0, sizeof(framebuffer));
-    draw_text(0, 0, pressed ? "Key pressed" : "Key released");
-    snprintf(line, sizeof(line), "R%d C%d", row, col);
-    draw_text(0, 2, line);
-    snprintf(line, sizeof(line), "[%s]", label ? label : "?");
-    draw_text(0, 4, line);
+    draw_text(0, 0, model->title);
+    draw_text(0, 2, model->line1);
+    draw_text(0, 4, model->line2);
+    draw_text(0, 6, model->line3);
     return flush();
 }

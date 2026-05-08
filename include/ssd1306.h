@@ -3,6 +3,7 @@
 #include <stdbool.h>
 
 #include "esp_err.h"
+#include "display_model.h"
 
 #ifndef OLED_SDA_GPIO
 #define OLED_SDA_GPIO 8
@@ -22,7 +23,7 @@ extern "C" {
 
 esp_err_t ssd1306_init(void);
 esp_err_t ssd1306_clear(void);
-esp_err_t ssd1306_show_key(int row, int col, const char *label, bool pressed);
+esp_err_t ssd1306_render_model(const display_model_t *model);
 
 #ifdef __cplusplus
 }

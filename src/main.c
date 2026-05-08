@@ -2,6 +2,7 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 
+#include "app_controller.h"
 #include "ble_keysim.h"
 #include "ssd1306.h"
 
@@ -21,6 +22,13 @@ void app_main(void)
         ESP_LOGI(TAG, "OLED ready on I2C addr 0x%02x", OLED_I2C_ADDR);
     } else {
         ESP_LOGW(TAG, "OLED not ready: %s", esp_err_to_name(err));
+    }
+
+    err = app_controller_init();
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "app controller ready");
+    } else {
+        ESP_LOGE(TAG, "app controller init failed: %s", esp_err_to_name(err));
     }
 
     err = ble_keysim_init();

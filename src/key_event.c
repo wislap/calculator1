@@ -2,9 +2,9 @@
 
 #include <stdbool.h>
 
+#include "app_controller.h"
 #include "esp_log.h"
 #include "keymap.h"
-#include "ssd1306.h"
 
 static const char *TAG = "key_event";
 static bool pressed[4][12];
@@ -26,9 +26,11 @@ static esp_err_t handle_transition(int row, int col, bool is_pressed)
     const char *label = keymap_label(row, col);
     ESP_LOGI(TAG, "key %s row=%d col=%d label=%s", is_pressed ? "down" : "up", row, col, label);
 
-    esp_err_t err = ssd1306_show_key(row, col, label, is_pressed);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(TAG, "OLED update failed: %s", esp_err_to_name(err));
+    esp_err_t err = app_controller_post_key(INPUT_SOURCE_BLE, is_pressed ? KEY_EVENT_DOWN : KEY_EVENT_UP, row, col);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "post key event failed: %s", esp_err_to_name(err));
+        *slot = !is_pressed;
+        return err;
     }
 
     return ESP_OK;
@@ -59,4 +61,5 @@ void key_event_release_all(void)
             }
         }
     }
+    ESP_ERROR_CHECK_WITHOUT_ABORT(app_controller_post_release_all(INPUT_SOURCE_BLE));
 }
