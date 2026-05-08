@@ -9,3 +9,4 @@ typedef enum {
 } key_event_type_t;
 
 esp_err_t key_event_handle(key_event_type_t type, int row, int col);
+void key_event_release_all(void);

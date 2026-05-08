@@ -49,3 +49,14 @@ esp_err_t key_event_handle(key_event_type_t type, int row, int col)
         return ESP_ERR_INVALID_ARG;
     }
 }
+
+void key_event_release_all(void)
+{
+    for (int row = 1; row <= 4; ++row) {
+        for (int col = 1; col <= 12; ++col) {
+            if (pressed[row - 1][col - 1]) {
+                ESP_ERROR_CHECK_WITHOUT_ABORT(handle_transition(row, col, false));
+            }
+        }
+    }
+}

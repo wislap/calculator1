@@ -123,6 +123,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         return 0;
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "BLE disconnected");
+        key_event_release_all();
+        last_seq = -1;
         advertise();
         return 0;
     case BLE_GAP_EVENT_ADV_COMPLETE:

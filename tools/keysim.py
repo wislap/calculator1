@@ -125,11 +125,13 @@ class KeyWriter:
     client: object | None = None
     loop: asyncio.AbstractEventLoop | None = None
     thread: threading.Thread | None = None
+    write_lock: threading.Lock | None = None
     seq: int = 0
 
     @classmethod
     def open(cls, address: str | None, name: str, timeout: float, dry_run: bool) -> "KeyWriter":
         writer = cls(dry_run=dry_run, address=address, name=name, timeout=timeout)
+        writer.write_lock = threading.Lock()
         if not dry_run:
             writer._start_loop()
             writer._run(writer._connect())
@@ -184,23 +186,43 @@ class KeyWriter:
             raise SystemExit("error: BLE connection failed")
         self.client = client
 
+    async def _disconnect_client(self) -> None:
+        if self.client is not None:
+            await self.client.disconnect()
+            self.client = None
+
     def make_packet(self, event: str, row: int, col: int) -> bytes:
         payload = packet(event, row, col, self.seq)
         self.seq = (self.seq + 1) & 0xFF
         return payload
 
-    def send_event(self, event: str, row: int, col: int) -> str:
-        payload = self.make_packet(event, row, col)
-        label = KEYMAP[row - 1][col - 1]
-        if self.dry_run:
-            return f"dry-run: {payload.hex(' ')} seq={payload[2]} {event} {row} {col} -> {label}"
+    async def _write_packet(self, payload: bytes) -> None:
         assert self.client is not None
-        self._run(self.client.write_gatt_char(EVENT_UUID, payload, response=True))
-        return f"sent: {event} {row} {col} -> {label}"
+        await self.client.write_gatt_char(EVENT_UUID, payload, response=True)
+
+    async def _reconnect(self) -> None:
+        await self._disconnect_client()
+        await asyncio.sleep(0.5)
+        await self._connect()
+
+    def send_event(self, event: str, row: int, col: int) -> str:
+        assert self.write_lock is not None
+        with self.write_lock:
+            payload = self.make_packet(event, row, col)
+            label = KEYMAP[row - 1][col - 1]
+            if self.dry_run:
+                return f"dry-run: {payload.hex(' ')} seq={payload[2]} {event} {row} {col} -> {label}"
+
+            try:
+                self._run(self._write_packet(payload))
+            except Exception:
+                self._run(self._reconnect())
+                self._run(self._write_packet(payload))
+            return f"sent: {event} {row} {col} -> {label}"
 
     def close(self) -> None:
         if self.client is not None:
-            self._run(self.client.disconnect())
+            self._run(self._disconnect_client())
             self.client = None
         if self.loop is not None:
             self.loop.call_soon_threadsafe(self.loop.stop)
@@ -337,12 +359,13 @@ const board = document.getElementById("board");
 const statusEl = document.getElementById("status");
 const held = new Set();
 const buttons = new Map();
+let sendQueue = Promise.resolve();
 
 function setStatus(text) {
   statusEl.textContent = text;
 }
 
-async function send(eventType, row, col) {
+async function sendNow(eventType, row, col) {
   const response = await fetch("/event", {
     method: "POST",
     headers: {"content-type": "application/json"},
@@ -350,6 +373,13 @@ async function send(eventType, row, col) {
   });
   const data = await response.json();
   setStatus(data.status || data.error || "sent");
+}
+
+function send(eventType, row, col) {
+  sendQueue = sendQueue
+    .then(() => sendNow(eventType, row, col))
+    .catch(error => setStatus(String(error)));
+  return sendQueue;
 }
 
 function keyId(row, col) {
@@ -361,7 +391,7 @@ function press(row, col) {
   if (held.has(id)) return;
   held.add(id);
   buttons.get(id)?.classList.add("pressed");
-  send("D", row, col).catch(error => setStatus(String(error)));
+  send("D", row, col);
 }
 
 function release(row, col) {
@@ -369,7 +399,7 @@ function release(row, col) {
   if (!held.has(id)) return;
   held.delete(id);
   buttons.get(id)?.classList.remove("pressed");
-  send("U", row, col).catch(error => setStatus(String(error)));
+  send("U", row, col);
 }
 
 function makeButton(row, col, label) {
@@ -453,6 +483,7 @@ def make_web_handler(writer: KeyWriter) -> type[BaseHTTPRequestHandler]:
             self.send_response(status)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(body)))
+            self.send_header("connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -464,15 +495,20 @@ def make_web_handler(writer: KeyWriter) -> type[BaseHTTPRequestHandler]:
             self.send_response(200)
             self.send_header("content-type", "text/html; charset=utf-8")
             self.send_header("content-length", str(len(body)))
+            self.send_header("connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
         def do_POST(self) -> None:
             if self.path == "/release-all":
-                for row, col in list(getattr(self.server, "held_keys", set())):
-                    writer.send_event("U", row, col)
-                getattr(self.server, "held_keys", set()).clear()
-                self.send_json(200, {"status": "released"})
+                try:
+                    with self.server.event_lock:
+                        for row, col in list(self.server.held_keys):
+                            writer.send_event("U", row, col)
+                        self.server.held_keys.clear()
+                    self.send_json(200, {"status": "released"})
+                except Exception as exc:
+                    self.send_json(400, {"error": str(exc)})
                 return
 
             if self.path != "/event":
@@ -485,12 +521,12 @@ def make_web_handler(writer: KeyWriter) -> type[BaseHTTPRequestHandler]:
                 event = data["event"]
                 row = int(data["row"])
                 col = int(data["col"])
-                status = writer.send_event(event, row, col)
-                held_keys = getattr(self.server, "held_keys", set())
-                if event == "D":
-                    held_keys.add((row, col))
-                elif event in {"U", "K"}:
-                    held_keys.discard((row, col))
+                with self.server.event_lock:
+                    status = writer.send_event(event, row, col)
+                    if event == "D":
+                        self.server.held_keys.add((row, col))
+                    elif event in {"U", "K"}:
+                        self.server.held_keys.discard((row, col))
                 self.send_json(200, {"status": status})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
@@ -501,16 +537,19 @@ def make_web_handler(writer: KeyWriter) -> type[BaseHTTPRequestHandler]:
 def run_web(writer: KeyWriter, host: str, port: int) -> None:
     server = ThreadingHTTPServer((host, port), make_web_handler(writer))
     server.held_keys = set()
+    server.event_lock = threading.Lock()
     url = f"http://{host}:{server.server_port}/"
     print(f"Web GUI: {url}")
-    webbrowser.open(url)
+    threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print()
     finally:
-        for row, col in list(server.held_keys):
-            writer.send_event("U", row, col)
+        with server.event_lock:
+            for row, col in list(server.held_keys):
+                writer.send_event("U", row, col)
+            server.held_keys.clear()
         server.server_close()
 
 

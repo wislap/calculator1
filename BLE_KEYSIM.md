@@ -63,6 +63,7 @@ Upload:
 
 The firmware initializes the OLED, starts NimBLE, and advertises the custom key
 service. Received BLE packets are converted into the shared key event layer.
+If BLE disconnects while keys are held, the firmware releases all held keys.
 
 ## Linux Host
 
@@ -83,6 +84,9 @@ It opens a local browser UI at:
 ```text
 http://127.0.0.1:8765/
 ```
+
+The browser queues key events and the local Python server processes them
+serially, so a quick press/release cannot overtake itself before reaching BLE.
 
 Run the same UI without hardware first:
 
