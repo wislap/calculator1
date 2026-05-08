@@ -39,4 +39,9 @@ void display_model_set_release_all(display_model_t *model, display_mode_t mode, 
 
 #ifdef __cplusplus
 }
+
+#include <string_view>
+
+void display_model_set_key_text(display_model_t *model, display_mode_t mode, bool exact_mode,
+                                std::string_view label, int row, int col, bool pressed);
 #endif

@@ -63,6 +63,16 @@ extern "C" void display_model_set_key(display_model_t *model, display_mode_t mod
     std::snprintf(model->line3, sizeof(model->line3), "[%s]", label ? label : "?");
 }
 
+void display_model_set_key_text(display_model_t *model, display_mode_t mode, bool exact_mode,
+                                std::string_view label, int row, int col, bool pressed)
+{
+    char text[24] {};
+    const auto len = label.size() < sizeof(text) - 1 ? label.size() : sizeof(text) - 1;
+    std::memcpy(text, label.data(), len);
+    text[len] = '\0';
+    display_model_set_key(model, mode, exact_mode, text, row, col, pressed);
+}
+
 extern "C" void display_model_set_release_all(display_model_t *model, display_mode_t mode, bool exact_mode)
 {
     if (model == nullptr) {

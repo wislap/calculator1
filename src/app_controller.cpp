@@ -2,9 +2,10 @@
 
 #include <cstddef>
 #include <cstring>
+#include <string_view>
 
 #include "app_config.h"
-#include "display_model.h"
+#include "app_state.hpp"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -16,16 +17,6 @@
 namespace {
 
 constexpr const char *TAG = "app_controller";
-
-struct AppSettings {
-    bool exact_mode = true;
-};
-
-struct AppState {
-    display_mode_t mode = DISPLAY_MODE_CALC;
-    AppSettings settings;
-    display_model_t display {};
-};
 
 template <typename T>
 class FreeRtosQueue {
@@ -85,8 +76,15 @@ private:
 
 FreeRtosQueue<input_event_t> input_queue;
 FreeRtosQueue<display_model_t> display_queue;
+struct PersistRequest {
+    SettingsSnapshot settings;
+    SymbolSnapshot symbols;
+};
+
+FreeRtosQueue<PersistRequest> storage_queue;
 TaskHandle_t controller_task;
 TaskHandle_t display_task;
+TaskHandle_t storage_task;
 AppState state;
 
 uint32_t now_ms()
@@ -105,7 +103,19 @@ void request_display_render()
         return;
     }
 
-    (void)display_queue.overwrite(state.display);
+    (void)display_queue.overwrite(state.display());
+}
+
+void request_storage_save()
+{
+    if (!storage_queue.ready()) {
+        return;
+    }
+
+    PersistRequest request {};
+    request.settings = state.settings();
+    request.symbols = state.symbols();
+    (void)storage_queue.overwrite(request);
 }
 
 void display_main(void *)
@@ -125,35 +135,66 @@ void display_main(void *)
     }
 }
 
-void apply_control_key(const char *label, key_event_type_t type)
+void storage_main(void *)
+{
+    ESP_LOGI(TAG, "storage task started on core %d", xPortGetCoreID());
+
+    PersistRequest request {};
+    while (true) {
+        if (!storage_queue.receive(request, portMAX_DELAY)) {
+            continue;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(APP_STORAGE_SAVE_DELAY_MS));
+        PersistRequest latest = request;
+        while (storage_queue.receive(latest, 0)) {
+            request = latest;
+        }
+
+        esp_err_t settings_err = SettingsStore::save_snapshot(request.settings);
+        esp_err_t symbols_err = SymbolStore::save_snapshot(request.symbols);
+        if (settings_err != ESP_OK) {
+            ESP_LOGW(TAG, "settings save failed: %s", esp_err_to_name(settings_err));
+        }
+        if (symbols_err != ESP_OK) {
+            ESP_LOGW(TAG, "symbols save failed: %s", esp_err_to_name(symbols_err));
+        }
+    }
+}
+
+bool apply_control_key(const char *label, key_event_type_t type)
 {
     if (type != KEY_EVENT_CLICK && type != KEY_EVENT_DOWN) {
-        return;
+        return false;
     }
 
     if (std::strcmp(label, "MODE") == 0) {
-        state.mode = state.mode == DISPLAY_MODE_CALC ? DISPLAY_MODE_SETTINGS : DISPLAY_MODE_CALC;
+        state.toggle_mode();
     } else if (std::strcmp(label, "KEYMAP") == 0) {
-        state.mode = state.mode == DISPLAY_MODE_KEYMAP ? DISPLAY_MODE_CALC : DISPLAY_MODE_KEYMAP;
+        state.toggle_keymap();
     } else if (std::strcmp(label, "EXACT") == 0) {
-        state.settings.exact_mode = !state.settings.exact_mode;
+        state.toggle_exact_mode();
+        return true;
     }
+    return false;
 }
 
 void handle_key_event(const input_event_t &event)
 {
     const char *label = keymap_label(event.row, event.col);
-    apply_control_key(label, event.key_type);
-    display_model_set_key(&state.display, state.mode, state.settings.exact_mode,
-                          label, event.row, event.col, is_pressed_event(event.key_type));
+    const bool needs_save = apply_control_key(label, event.key_type);
+    state.show_key(std::string_view(label), event.row, event.col, is_pressed_event(event.key_type));
     ESP_LOGI(TAG, "input key type=%d row=%d col=%d label=%s mode=%d exact=%d",
-             event.key_type, event.row, event.col, label, state.mode, state.settings.exact_mode);
+             event.key_type, event.row, event.col, label, state.mode(), state.exact_mode());
     request_display_render();
+    if (needs_save) {
+        request_storage_save();
+    }
 }
 
 void handle_release_all()
 {
-    display_model_set_release_all(&state.display, state.mode, state.settings.exact_mode);
+    state.show_release_all();
     ESP_LOGI(TAG, "all keys released");
     request_display_render();
 }
@@ -161,7 +202,11 @@ void handle_release_all()
 void controller_main(void *)
 {
     ESP_LOGI(TAG, "controller task started on core %d", xPortGetCoreID());
-    display_model_set_boot(&state.display);
+    esp_err_t err = state.initialize();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "app state initialized with storage fallback: %s", esp_err_to_name(err));
+    }
+    state.show_boot();
     request_display_render();
 
     input_event_t event {};
@@ -199,8 +244,28 @@ extern "C" esp_err_t app_controller_init(void)
         input_queue.reset();
         return ESP_ERR_NO_MEM;
     }
+    if (!storage_queue.create(APP_STORAGE_QUEUE_DEPTH)) {
+        display_queue.reset();
+        input_queue.reset();
+        return ESP_ERR_NO_MEM;
+    }
 
     BaseType_t ok = xTaskCreatePinnedToCore(
+        storage_main,
+        "storage/save",
+        APP_STORAGE_STACK_WORDS,
+        nullptr,
+        APP_STORAGE_PRIORITY,
+        &storage_task,
+        COMPUTE_CORE_ID);
+    if (ok != pdPASS) {
+        storage_queue.reset();
+        display_queue.reset();
+        input_queue.reset();
+        return ESP_ERR_NO_MEM;
+    }
+
+    ok = xTaskCreatePinnedToCore(
         display_main,
         "control/display",
         APP_DISPLAY_STACK_WORDS,
@@ -209,6 +274,9 @@ extern "C" esp_err_t app_controller_init(void)
         &display_task,
         CONTROL_CORE_ID);
     if (ok != pdPASS) {
+        vTaskDelete(storage_task);
+        storage_task = nullptr;
+        storage_queue.reset();
         display_queue.reset();
         input_queue.reset();
         return ESP_ERR_NO_MEM;
@@ -224,9 +292,12 @@ extern "C" esp_err_t app_controller_init(void)
         CONTROL_CORE_ID);
     if (ok != pdPASS) {
         vTaskDelete(display_task);
+        vTaskDelete(storage_task);
         input_queue.reset();
         display_queue.reset();
+        storage_queue.reset();
         display_task = nullptr;
+        storage_task = nullptr;
         return ESP_ERR_NO_MEM;
     }
 
